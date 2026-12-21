@@ -63,6 +63,9 @@ function model(on: On, answer: (e: ModelCompleteInput) => ModelCompleteResult) {
   return calls
 }
 
+/** Master prompt is off by default; these tests turn it on. */
+const ON = { options: { masterPrompt: true } }
+
 const reply = (text: string): ModelCompleteResult => ({ isAnswered: true, text, usage: ZERO })
 
 /** A prompt box in memory, with every fill recorded. */
@@ -90,8 +93,33 @@ test('the bar shows context, 5h and 7d rings and a warm cache, on every surface'
     expect(await ui.find({ type: 'Text', text: /64%/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /12%/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /warm.*42m/ })).toBeDefined()
-    expect(await ui.find({ key: 'master' })).toBeDefined()
+    expect(await ui.find({ key: 'master' })).toBeUndefined() // off by default
     expect(await ui.find({ key: 'undo' })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('Master prompt is off by default: no button, no model call', async ($, on) => {
+  engine(on)
+  promptBox(on, 'a draft')
+  const calls = model(on, () => reply('x'))
+  await start($)
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ key: 'master' })).toBeUndefined()
+    await ui.unmount()
+  }
+  expect(calls).toHaveLength(0)
+})
+
+test('turned on in config, the Master prompt button shows on every surface', ON, async ($, on) => {
+  engine(on)
+  await start($)
+
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ key: 'master' })).toBeDefined()
     await ui.unmount()
   }
 })
@@ -143,7 +171,7 @@ test('before any figures exist, the bar shows dashes and a cold cache', async ($
   }
 })
 
-test('Master prompt rewrites the draft with the conversation, and Undo puts it back', async ($, on) => {
+test('Master prompt rewrites the draft with the conversation, and Undo puts it back', ON, async ($, on) => {
   engine(on)
   const box = promptBox(on, '')
   const calls = model(on, () => reply('```\nFind and fix the login bug, then add a test.\n```'))
@@ -167,7 +195,7 @@ test('Master prompt rewrites the draft with the conversation, and Undo puts it b
   }
 })
 
-test('with no conversation yet, Master prompt rewrites the draft alone', async ($, on) => {
+test('with no conversation yet, Master prompt rewrites the draft alone', ON, async ($, on) => {
   engine(on, { ...USAGE, context: { window: 200_000 } })
   const box = promptBox(on, 'build a todo app')
   const calls = model(on, () => reply('Build a complete todo app with tests.'))
@@ -184,7 +212,7 @@ test('with no conversation yet, Master prompt rewrites the draft alone', async (
 
 test(
   'the model option picks the model for a standalone rewrite',
-  { options: { useConversation: false, model: 'haiku' } },
+  { options: { masterPrompt: true, useConversation: false, model: 'haiku' } },
   async ($, on) => {
     engine(on)
     promptBox(on, 'draft')
@@ -200,7 +228,7 @@ test(
   },
 )
 
-test('an empty draft makes no model call', async ($, on) => {
+test('an empty draft makes no model call', ON, async ($, on) => {
   engine(on)
   promptBox(on, '   ')
   const toasts: string[] = []
@@ -219,7 +247,7 @@ test('an empty draft makes no model call', async ($, on) => {
   await ui.unmount()
 })
 
-test('a draft edited during the rewrite is kept, not overwritten', async ($, on) => {
+test('a draft edited during the rewrite is kept, not overwritten', ON, async ($, on) => {
   engine(on)
   const box = promptBox(on, 'first draft')
   model(on, () => {
@@ -236,7 +264,7 @@ test('a draft edited during the rewrite is kept, not overwritten', async ($, on)
   await ui.unmount()
 })
 
-test('a failed model call leaves the draft alone', async ($, on) => {
+test('a failed model call leaves the draft alone', ON, async ($, on) => {
   engine(on)
   const box = promptBox(on, 'keep me')
   model(on, () => ({
@@ -253,6 +281,27 @@ test('a failed model call leaves the draft alone', async ($, on) => {
 
   expect(box.fills).toEqual([])
   expect(await ui.find({ key: 'undo' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a fork that fails at the API falls back to the draft alone, with no token cap on the fork', ON, async ($, on) => {
+  engine(on)
+  const box = promptBox(on, 'tidy the readme')
+  const calls = model(on, e =>
+    e.from
+      ? { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: ZERO }
+      : reply('Tidy the README.'),
+  )
+  await start($)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'master' })
+
+  expect(calls).toHaveLength(2)
+  expect(calls[0]?.from).toBeDefined()
+  expect(calls[0]?.maxTokens).toBeUndefined()
+  expect(calls[1]?.from).toBeUndefined()
+  expect(box.text).toBe('Tidy the README.')
   await ui.unmount()
 })
 
@@ -274,60 +323,28 @@ test('the bar yields to a survey', async ($, on) => {
   await ui.unmount()
 })
 
-test('Master prompt asks questions in the box, then turns the answers into simple goals', async ($, on) => {
+test('one press turns a messy draft into a short, plain prompt', ON, async ($, on) => {
   engine(on)
   const box = promptBox(on, 'fix login, fix the login bug, also add dark mode')
-  let round = 0
-  const calls = model(on, () => {
-    round += 1
-    return round === 1
-      ? reply('QUESTIONS\n1. Web or mobile login?\n2. Dark mode for the whole app?')
-      : reply('PROMPT\nGoals:\n1. Fix the web login bug.\n2. Add dark mode to the whole app.')
-  })
+  const calls = model(on, () =>
+    reply('```\nFix the login bug and add dark mode.\n- Login: web app.\n```'),
+  )
   await start($)
 
   for (const surface of ['terminal', 'desktop'] as const) {
-    round = 0
     calls.length = 0
     box.text = 'fix login, fix the login bug, also add dark mode'
     const ui = await $.ui.mount({ ...BAND, surface })
 
-    // Press 1: the questions land under the draft, an answer line after each.
     await ui.press({ key: 'master' })
-    expect(calls[0]?.prompt).toContain('QUESTIONS')
-    expect(box.text).toBe(
-      'fix login, fix the login bug, also add dark mode\n\n' +
-        '── Master prompt questions ── answer after each →, then press Master prompt again\n' +
-        '1. Web or mobile login?\n→ \n' +
-        '2. Dark mode for the whole app?\n→ ',
-    )
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.prompt).toContain('Plain, everyday words')
+    expect(calls[0]?.prompt).toContain('Say each thing once')
+    expect(calls[0]?.prompt).not.toContain('QUESTIONS')
+    expect(box.text).toBe('Fix the login bug and add dark mode.\n- Login: web app.')
 
-    // The person answers in the box, then presses again.
-    box.text = box.text.replace('login?\n→ ', 'login?\n→ web').replace('app?\n→ ', 'app?\n→ yes')
-    await ui.press({ key: 'master' })
-    expect(calls[1]?.prompt).toContain('my answers')
-    expect(calls[1]?.prompt).toContain('→ web')
-    expect(calls[1]?.prompt).not.toContain('reply with the line QUESTIONS')
-    expect(box.text).toBe('Goals:\n1. Fix the web login bug.\n2. Add dark mode to the whole app.')
-
-    // Undo goes back one step: to the answered questions.
     await ui.press({ key: 'undo' })
-    expect(box.text).toContain('→ web')
+    expect(box.text).toBe('fix login, fix the login bug, also add dark mode')
     await ui.unmount()
   }
-})
-
-test('a clear draft goes straight to the prompt, and every ask says to dedupe into goals', async ($, on) => {
-  engine(on)
-  const box = promptBox(on, 'rename foo to bar in src/a.ts, rename foo to bar')
-  const calls = model(on, () => reply('PROMPT\nGoals:\n1. Rename foo to bar in src/a.ts.'))
-  await start($)
-
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  await ui.press({ key: 'master' })
-
-  expect(calls[0]?.prompt).toContain('Remove duplicates')
-  expect(calls[0]?.prompt).toContain('Goals:')
-  expect(box.text).toBe('Goals:\n1. Rename foo to bar in src/a.ts.')
-  await ui.unmount()
 })
