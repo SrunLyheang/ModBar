@@ -10,7 +10,22 @@ export type Gauges = {
   sevenDay?: number
   /** When the prompt cache expires, in ms since the epoch; absent when cold. */
   cacheExpiresAt?: number
+  /** The model's context window, in tokens. */
+  contextWindow?: number
+  /** The biggest parts of the context, estimated locally as /context does. */
+  contextTop?: { name: string; tokens: number }[]
+  /** Tokens at which auto-compaction runs; absent when it is off or unknown. */
+  autoCompactAt?: number
+  /** When the 5-hour limit resets, in ms since the epoch. */
+  fiveHourResetsAt?: number
+  /** When the 7-day limit resets, in ms since the epoch. */
+  sevenDayResetsAt?: number
+  /** What this session has cost so far at API prices, in US dollars. */
+  costUsd?: number
 }
+
+/** Which ring's details a tap opened on the phone app; null when closed. */
+export type Tapped = 'ctx' | '5h' | '7d' | null
 
 /** The Master prompt button's state. */
 export type Master = {
@@ -22,6 +37,6 @@ export type Master = {
 
 declare module 'claude-code' {
   interface PluginState {
-    modbar: { gauges: Gauges; now: number; master: Master }
+    modbar: { gauges: Gauges; now: number; master: Master; tapped: Tapped }
   }
 }

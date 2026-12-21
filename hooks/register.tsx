@@ -2,16 +2,20 @@ import { atom, read, update } from 'claude-code'
 import type {
   EngineInterface,
   Register,
+  SessionContextBreakdown,
   SessionContextUsage,
+  SessionCost,
   SessionPromptCache,
   SessionRateLimit,
 } from 'claude-code'
 
-import type { Gauges, Master } from '../types'
+import type { Gauges, Master, Tapped } from '../types'
 
 // What the bar draws. Kept in $.state so a redraw follows every write.
 const gauges = atom({ plugin: 'modbar', key: 'gauges' } as const, {} as Gauges)
 const now = atom({ plugin: 'modbar', key: 'now' } as const, 0)
+// Which ring's details a tap opened on the phone app, which has no hover.
+const tapped = atom({ plugin: 'modbar', key: 'tapped' } as const, null as Tapped)
 const master = atom({ plugin: 'modbar', key: 'master' } as const, {
   isBusy: false,
   original: null,
@@ -24,17 +28,53 @@ export function toGauges(figures: {
   context: SessionContextUsage
   rateLimits: readonly SessionRateLimit[]
   promptCache?: SessionPromptCache
+  cost?: SessionCost
 }): Gauges {
-  const limit = (kind: string) =>
-    figures.rateLimits.find(r => r.kind === kind)?.percentUsed
+  const limit = (kind: string) => figures.rateLimits.find(r => r.kind === kind)
+  const resets = (kind: string) => {
+    const at = limit(kind)?.resetsAt
+    const ms = at === undefined ? NaN : Date.parse(at)
+    return Number.isFinite(ms) ? ms : undefined
+  }
   const cache = figures.promptCache
 
   return {
     context: figures.context.percent,
     contextTokens: figures.context.tokens,
-    fiveHour: limit('five_hour'),
-    sevenDay: limit('seven_day'),
+    contextWindow: figures.context.window,
+    fiveHour: limit('five_hour')?.percentUsed,
+    sevenDay: limit('seven_day')?.percentUsed,
+    fiveHourResetsAt: resets('five_hour'),
+    sevenDayResetsAt: resets('seven_day'),
+    costUsd: figures.cost?.usd,
     cacheExpiresAt: cache?.isWarm ? cache.expiresAt : undefined,
+    ...fromBreakdown(figures.context.breakdown),
+  }
+}
+
+/** The biggest parts of a /context breakdown: the top four, the rest summed. */
+export function fromBreakdown(b: SessionContextBreakdown | undefined): Pick<Gauges, 'contextTop' | 'autoCompactAt'> {
+  if (!b) return {}
+  const used = b.categories
+    .filter(c => c.kind === 'used' && c.tokens > 0)
+    .sort((x, y) => y.tokens - x.tokens)
+  const top = used.slice(0, 4).map(c => ({ name: c.name, tokens: c.tokens }))
+  const rest = used.slice(4).reduce((sum, c) => sum + c.tokens, 0)
+  if (rest > 0) top.push({ name: 'Other', tokens: rest })
+
+  return { contextTop: top, autoCompactAt: b.autoCompactThreshold }
+}
+
+/**
+ * The context broken down by type. `summary` estimates locally, as /context
+ * does: no API call and nothing added to the conversation.
+ */
+async function breakdownFor($: $) {
+  try {
+    const usage = await $.session.usage({ breakdown: 'summary' })
+    return fromBreakdown(usage.context.breakdown)
+  } catch {
+    return {}
   }
 }
 
@@ -167,6 +207,71 @@ export function warningsFor(
   return out
 }
 
+// Hover details -------------------------------------------------------------
+// What a ring shows while the pointer rests on it. Only figures the engine
+// already has: no model call, nothing added to the conversation.
+
+/** Time until `ms` as a short figure: 45m, 2h 14m, 3d 5h. */
+export function timeLeft(ms: number) {
+  const mins = Math.max(0, Math.ceil(ms / 60_000))
+  if (mins < 60) return `${mins}m`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `${hours}h ${mins % 60}m`
+
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`
+}
+
+/** A clock time in the person's own time zone: 3:40 PM, or Tue 3:40 PM. */
+function clockTime(ms: number, withDay: boolean) {
+  try {
+    return new Date(ms).toLocaleString(undefined, {
+      ...(withDay ? { weekday: 'short' } : {}),
+      hour: 'numeric',
+      minute: '2-digit',
+    })
+  } catch {
+    return null
+  }
+}
+
+/** The context ring's details, one line each. */
+export function contextDetails(g: Gauges) {
+  if (g.contextTokens === undefined) {
+    return ['Context: no reading yet. It shows after Claude first answers.']
+  }
+  const lines = [
+    g.contextWindow
+      ? `Context: ${kTokens(g.contextTokens)} of ${kTokens(g.contextWindow)} tokens used (${pct(g.context)}), ${kTokens(Math.max(0, g.contextWindow - g.contextTokens))} left`
+      : `Context: ${kTokens(g.contextTokens)} tokens used (${pct(g.context)})`,
+  ]
+  if (g.contextTop?.length) {
+    lines.push(`Biggest parts (estimate): ${g.contextTop.map(c => `${c.name} ${kTokens(c.tokens)}`).join(' · ')}`)
+  }
+  if (g.autoCompactAt) lines.push(`Auto-compacts at about ${kTokens(g.autoCompactAt)}`)
+
+  return lines
+}
+
+/** A usage-limit ring's details, one line each. */
+export function limitDetails(name: '5-hour' | '7-day', g: Gauges, at: number) {
+  const percent = name === '5-hour' ? g.fiveHour : g.sevenDay
+  const resetsAt = name === '5-hour' ? g.fiveHourResetsAt : g.sevenDayResetsAt
+  if (percent === undefined) {
+    return [`${name} limit: no reading yet (only shown on a Claude subscription, after the first answer).`]
+  }
+  const lines = [`${name} limit: ${pct(percent)} used, ${pct(Math.max(0, 100 - Math.round(percent)))} left`]
+  if (resetsAt !== undefined) {
+    const time = clockTime(resetsAt, name === '7-day')
+    lines.push(`Resets in ${timeLeft(resetsAt - at)}${time ? ` (${time})` : ''}`)
+  }
+  if (g.costUsd !== undefined) {
+    lines.push(`This session so far: $${g.costUsd.toFixed(2)} at API prices`)
+  }
+  lines.push('Shared by all your Claude use. Claude Code gets no split by session or tool.')
+
+  return lines
+}
+
 // Ring drawing ------------------------------------------------------------
 
 const GREEN = '#2fa36b'
@@ -221,7 +326,8 @@ let stop: AbortController | undefined
 
 export async function refresh($: $) {
   const usage = await $.session.usage()
-  await update($, gauges, () => toGauges(usage))
+  const parts = await breakdownFor($)
+  await update($, gauges, () => ({ ...toGauges(usage), ...parts }))
   const t = await $.clock.now()
   await update($, now, () => t)
 }
@@ -330,7 +436,12 @@ export const register: Register = (on, options) => {
 
   on('session.measure', async ($, e, next) => {
     const t = await $.clock.now()
-    await update($, gauges, () => toGauges(e))
+    const prev = await read($, gauges)
+    // The breakdown is redone only when the context moved.
+    const parts = e.changed.includes('context')
+      ? await breakdownFor($)
+      : { contextTop: prev.contextTop, autoCompactAt: prev.autoCompactAt }
+    await update($, gauges, () => ({ ...toGauges(e), ...parts }))
     await update($, now, () => t)
 
     return next(e)
@@ -338,6 +449,7 @@ export const register: Register = (on, options) => {
 
   on('prompt.submit', async ($, e, next) => {
     await update($, master, m => ({ ...m, original: null }))
+    await update($, tapped, () => null) // sending a prompt closes tapped details
 
     // Only the person's own prompts, typed here or from their phone.
     const isOwn = e.origin.kind === 'composer' || e.origin.kind === 'bridge'
@@ -389,7 +501,25 @@ export const register: Register = (on, options) => {
         ? `${kTokens(g.contextTokens)}: write a handoff`
         : null
 
-    
+    // Hover details: hidden until the pointer rests on the ring that shares
+    // their scope. The surface does it alone; no hook runs on hover.
+    // The phone app has no pointer: there a tap on a ring's name opens its
+    // details instead (MOBILE below), so no hidden hover rows are drawn.
+    const isMobile = e.surface === 'mobile'
+    const open = await read($, tapped)
+    const details = [
+      { scope: 'modbar-ctx', lines: contextDetails(g) },
+      { scope: 'modbar-5h', lines: limitDetails('5-hour', g, at) },
+      { scope: 'modbar-7d', lines: limitDetails('7-day', g, at) },
+    ]
+    const hoverDetails = isMobile ? [] : details
+    const tappedLines = isMobile ? details.find(d => d.scope === `modbar-${open}`)?.lines : undefined
+
+    /** Tap a ring: open its details, or close them when already open. */
+    async function onTap(ring: NonNullable<Tapped>) {
+      await update($, tapped, x => (x === ring ? null : ring))
+    }
+
     function onMaster() {
       if (m.isBusy) {
         stop?.abort()
@@ -406,20 +536,23 @@ export const register: Register = (on, options) => {
 
     if (e.surface === 'terminal') {
       const { Box, Button, Text } = $.ui.resolve(e)
-      const ring = (label: string, p: number | undefined) => (
-        <Text>
-          <Text color={p === undefined ? 'inactive' : themeFor(p)}>{ringGlyph(p)}</Text>
-          <Text dimColor> {label} </Text>
-          {pct(p)}
-        </Text>
+      const ring = (scope: string, label: string, p: number | undefined) => (
+        <Box hover={{ scope }}>
+          <Text>
+            <Text color={p === undefined ? 'inactive' : themeFor(p)}>{ringGlyph(p)}</Text>
+            <Text dimColor> {label} </Text>
+            {pct(p)}
+          </Text>
+        </Box>
       )
 
       return (
+        <Box flexDirection="column" width="100%">
         <Box gap={2} flexWrap="wrap" justifyContent="space-between" width="100%">
           <Box gap={2}>
-            {ring('ctx', g.context)}
-            {ring('5h', g.fiveHour)}
-            {ring('7d', g.sevenDay)}
+            {ring('modbar-ctx', 'ctx', g.context)}
+            {ring('modbar-5h', '5h', g.fiveHour)}
+            {ring('modbar-7d', '7d', g.sevenDay)}
             <Text>
               <Text color={left === null ? 'inactive' : 'success'}>{left === null ? '❄' : '♨'}</Text>
               <Text dimColor> cache </Text>
@@ -446,17 +579,30 @@ export const register: Register = (on, options) => {
             ) : null}
           </Box>
         </Box>
+        {hoverDetails.map(d => (
+          <Box key={d.scope} flexDirection="column" display="none" hover={{ scope: d.scope, display: 'flex' }}>
+            {d.lines.map(line => (
+              <Text dimColor>{line}</Text>
+            ))}
+          </Box>
+        ))}
+        </Box>
       )
     }
 
     {
       const { Box, Button, Svg, Text } = $.ui.resolve(e)
-      const ring = (key: string, label: string, p: number | undefined) => (
-        <Box key={key} gap="xs" alignItems="center">
+      const ring = (key: NonNullable<Tapped>, label: string, p: number | undefined) => (
+        <Box key={key} gap="xs" alignItems="center" hover={{ scope: `modbar-${key}` }}>
           <Svg source={ringSvg(p)} alt={`${label} ${pct(p)}`} width={18} height={18} />
-          <Text size="footnote" dimColor>
-            {label}
-          </Text>
+          {isMobile ? (
+            // MOBILE: the name is a plain button; a tap opens or closes details.
+            <Button key={`tap-${key}`} label={label} plain dimColor onPress={() => onTap(key)} />
+          ) : (
+            <Text size="footnote" dimColor>
+              {label}
+            </Text>
+          )}
           <Text size="footnote" tabular>
             {pct(p)}
           </Text>
@@ -464,6 +610,7 @@ export const register: Register = (on, options) => {
       )
 
       return (
+        <Box flexDirection="column" gap="xs">
         <Box gap="md" alignItems="center" justifyContent="space-between" flexWrap="wrap">
           <Box gap="md" alignItems="center" flexWrap="wrap">
             {ring('ctx', 'Context', g.context)}
@@ -492,6 +639,26 @@ export const register: Register = (on, options) => {
               />
             ) : null}
           </Box>
+        </Box>
+        {hoverDetails.map(d => (
+          <Box key={`${d.scope}-details`} flexDirection="column" display="none" hover={{ scope: d.scope, display: 'flex' }}>
+            {d.lines.map(line => (
+              <Text size="footnote" dimColor>
+                {line}
+              </Text>
+            ))}
+          </Box>
+        ))}
+        {tappedLines ? (
+          <Box key="tapped-details" flexDirection="column" gap="xs">
+            {tappedLines.map(line => (
+              <Text size="footnote" dimColor>
+                {line}
+              </Text>
+            ))}
+            <Button key="tap-hide" label="Hide" plain dimColor onPress={() => update($, tapped, () => null)} />
+          </Box>
+        ) : null}
         </Box>
       )
     }

@@ -1,8 +1,14 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { ModelCompleteInput, ModelCompleteResult, On, SessionUsage } from 'claude-code'
+import type {
+  ModelCompleteInput,
+  ModelCompleteResult,
+  On,
+  SessionContextBreakdown,
+  SessionUsage,
+} from 'claude-code'
 
-import { isBigPrompt, warningsFor } from '../hooks/register'
+import { isBigPrompt, limitDetails, timeLeft, warningsFor } from '../hooks/register'
 
 const T0 = 1_000_000_000
 const MIN = 60_000
@@ -435,4 +441,100 @@ test('warnings can be turned off', { options: { warnings: false } }, async ($, o
   const r = await $.prompt.submit({ text: 'go', wait: false, origin: COMPOSER })
   expect(r.drop).toBeUndefined()
   expect(entered).toEqual(['go'])
+})
+
+// Hover details ---------------------------------------------------------------
+
+const HOUR = 60 * MIN
+
+const DETAILED: SessionUsage = {
+  ...USAGE,
+  context: {
+    ...USAGE.context,
+    breakdown: {
+      categories: [
+        { name: 'Messages', tokens: 60_000, color: 'x', isDeferred: false, kind: 'used' },
+        { name: 'System tools', tokens: 15_000, color: 'x', isDeferred: false, kind: 'used' },
+        { name: 'System prompt', tokens: 4_000, color: 'x', isDeferred: false, kind: 'used' },
+        { name: 'Memory files', tokens: 3_000, color: 'x', isDeferred: false, kind: 'used' },
+        { name: 'Skills', tokens: 2_000, color: 'x', isDeferred: false, kind: 'used' },
+        { name: 'Free space', tokens: 116_000, color: 'x', isDeferred: false, kind: 'free' },
+      ],
+      autoCompactThreshold: 167_000,
+    } as unknown as SessionContextBreakdown,
+  },
+  rateLimits: [
+    { kind: 'five_hour', percentUsed: 63.5, resetsAt: new Date(T0 + 2 * HOUR + 14 * MIN).toISOString() },
+    { kind: 'seven_day', percentUsed: 12, resetsAt: new Date(T0 + 3 * 24 * HOUR + 5 * HOUR).toISOString() },
+  ],
+  cost: { usd: 1.234 },
+}
+
+test('hovering a ring shows its details: context used and its biggest parts, limits with reset time', async ($, on) => {
+  engine(on, DETAILED)
+  await start($)
+
+  for (const surface of ['terminal', 'desktop', 'vscode'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ type: 'Text', text: /84k of 200k tokens used \(42%\), 116k left/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Messages 60k · System tools 15k · System prompt 4k · Memory files 3k · Other 2k/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Auto-compacts at about 167k/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /5-hour limit: 64% used, 36% left/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Resets in 2h 14m/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Resets in 3d 5h/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /\$1\.23 at API prices/ })).toBeDefined()
+
+    // Hidden until hovered: each detail box is revealed by its ring's scope.
+    const drawn = JSON.stringify(await ui.drawn())
+    for (const scope of ['modbar-ctx', 'modbar-5h', 'modbar-7d']) {
+      expect(drawn).toContain(`"hover":{"scope":"${scope}","display":"flex"}`)
+    }
+    expect(drawn).toContain('"display":"none"')
+    await ui.unmount()
+  }
+})
+
+test('on the phone, a tap on a ring shows its details; tapping again, Hide or sending closes them', async ($, on) => {
+  engine(on, DETAILED)
+  core(on)
+  await start($)
+  const ui = await $.ui.mount({ ...BAND, surface: 'mobile' })
+  expect(await ui.find({ type: 'Text', text: /Resets in/ })).toBeUndefined() // closed at first
+
+  await ui.press({ key: 'tap-5h' })
+  expect(await ui.find({ type: 'Text', text: /Resets in 2h 14m/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /84k of 200k/ })).toBeUndefined()
+
+  await ui.press({ key: 'tap-ctx' }) // another ring switches
+  expect(await ui.find({ type: 'Text', text: /84k of 200k/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Resets in/ })).toBeUndefined()
+
+  await ui.press({ key: 'tap-ctx' }) // the same ring closes
+  expect(await ui.find({ type: 'Text', text: /84k of 200k/ })).toBeUndefined()
+
+  await ui.press({ key: 'tap-7d' })
+  await ui.press({ key: 'tap-hide' })
+  expect(await ui.find({ type: 'Text', text: /Resets in/ })).toBeUndefined()
+
+  await ui.press({ key: 'tap-7d' })
+  await $.prompt.submit({ text: 'hi', wait: false, origin: COMPOSER })
+  expect(await ui.find({ type: 'Text', text: /Resets in/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('hover details say plainly when there is no reading yet', async ($, on) => {
+  engine(on, { startedAt: T0, context: { window: 200_000 }, rateLimits: [] })
+  await start($)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Context: no reading yet/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /5-hour limit: no reading yet/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('time left reads short', () => {
+  expect(timeLeft(45 * MIN)).toBe('45m')
+  expect(timeLeft(2 * HOUR + 14 * MIN)).toBe('2h 14m')
+  expect(timeLeft(3 * 24 * HOUR + 5 * HOUR)).toBe('3d 5h')
+  expect(timeLeft(-5)).toBe('0m')
+  expect(limitDetails('7-day', { sevenDay: 12 }, T0)[0]).toBe('7-day limit: 12% used, 88% left')
 })
