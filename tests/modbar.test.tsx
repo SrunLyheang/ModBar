@@ -261,7 +261,7 @@ test('a fork that fails at the API falls back to the draft alone, with no token 
   const box = promptBox(on, 'tidy the readme')
   const calls = model(on, e =>
     e.from
-      ? { isAnswered: false, reason: 'api-error', status: 400, error: 'max_tokens too low', usage: ZERO }
+      ? { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: ZERO }
       : reply('PROMPT\nGoals:\n1. Tidy the README.'),
   )
   await start($)
