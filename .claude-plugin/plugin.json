@@ -1,0 +1,21 @@
+{
+  "name": "modbar",
+  "version": "0.1.0",
+  "description": "A bar above the prompt: context and usage-limit rings, prompt cache warm/cold, and a Master prompt button that rewrites your draft.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "useConversation": {
+      "type": "boolean",
+      "title": "Master prompt reads the conversation",
+      "description": "Rewrite with this chat's context (uses your session's model and its prompt cache). Off: rewrite the draft alone.",
+      "default": true
+    },
+    "model": {
+      "type": "string",
+      "title": "Master prompt model",
+      "description": "Model for a rewrite that does not read the conversation (and for the first prompt of a session).",
+      "default": "opus",
+      "options": ["opus", "sonnet", "haiku"]
+    }
+  }
+}
