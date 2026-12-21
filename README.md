@@ -8,7 +8,7 @@ A Claude Code mod that adds one bar above your prompt box.
 
 - **Rings**: how full your context window is, and how much of your 5-hour and 7-day usage limits you have used. Green under 50%, amber under 80%, red from 80%. A dash means Claude Code has no figure yet (before the first reply, or when you are not on a subscription).
 - **Prompt cache**: `warm` with the minutes left, or `cold`. The time comes from Claude Code itself, so it follows your real cache lifetime (1 hour, or 5 minutes on some setups). It counts down on its own.
-- **Master prompt**: rewrites the draft in your prompt box into a stronger, more ambitious prompt and puts it back in the box. Nothing is sent: read it, edit it, then send. **Undo** puts your draft back.
+- **Master prompt**: turns a rough brain-dump in your prompt box into a short, clean prompt: duplicates merged, grouped into goals. If something is unclear, it first asks you questions right in the prompt box. Nothing is sent until you send it.
 
 The bar only reads Claude Code's own numbers. It makes no model calls. Only a press of **Master prompt** calls the model.
 
@@ -43,11 +43,27 @@ claude --plugin-dir ./modbar
 
 ## Using Master prompt
 
-1. Type a rough draft in the prompt box.
-2. Press **Master prompt** (Desktop: click it; terminal: click it, or press `ctrl+x tab` to focus the bar, then `m`).
-3. Read the rewrite in the box. Send it, edit it, or press **Undo** (`u`).
+1. Type what you want in the prompt box, in any order. Repeats are fine.
+2. Press **Master prompt** (Desktop: click it; terminal: click it, or `ctrl+x tab` to focus the bar, then `m`).
+3. If Claude is unsure about something, questions appear under your text:
+   ```
+   ── Master prompt questions ── answer after each →, then press Master prompt again
+   1. Web or mobile login?
+   → web
+   2. Dark mode for the whole app?
+   → yes
+   ```
+   Type your answers after each `→` and press **Master prompt** again. A blank answer is fine: Claude picks something sensible and notes it as `Assumed:`.
+4. You get a simple prompt, then read it and send:
+   ```
+   Goals:
+   1. Fix the web login bug.
+   2. Add dark mode to the whole app.
+   Details:
+   - ...
+   ```
 
-Press it again while it runs to cancel. If you type in the box while it runs, your text is kept and the rewrite is dropped.
+If nothing is unclear, step 3 is skipped. **Undo** (`u`) goes back one step. Press **Master prompt** while it runs to cancel; if you type while it runs, your text is kept.
 
 ## Settings
 

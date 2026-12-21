@@ -46,39 +46,86 @@ export function cacheMinutesLeft(expiresAt: number | undefined, at: number) {
   return Math.ceil((expiresAt - at) / 60_000)
 }
 
-/** The instructions that turn a draft into a Master prompt. */
+/** The line that starts the questions Master prompt puts in the box. */
+export const QUESTIONS_MARK = '── Master prompt questions ──'
+const ANSWER = '→ '
+
+/** How the final prompt is written, the same in both rounds. */
+const SHAPE = [
+  'Write the prompt like this, and keep it simple:',
+  '- Remove duplicates: merge every point that says the same thing, so each idea appears once.',
+  '- "Goals:" then a numbered list, one short line per goal, in plain words.',
+  '- "Details:" then bullets, only for constraints, names or specifics I actually gave. Leave it out if there are none.',
+  '- Keep my names, paths, numbers and quotes exactly as written. Add no new requirements, no filler, no headings beyond these.',
+]
+
+/**
+ * The instructions for one press. With no questions in the draft yet, the
+ * model may ask; once the draft holds answered questions, it writes the prompt.
+ */
 export function masterAsk(draft: string, withConversation: boolean) {
+  const isAnswerRound = draft.includes(QUESTIONS_MARK)
+  const context = withConversation
+    ? 'Use what this conversation already settled; never ask about that.'
+    : 'Do not invent facts, file names or numbers I did not give.'
+
+  const round = isAnswerRound
+    ? [
+        'Below is my rough request, followed by your questions and my answers (after each →).',
+        'Use the answers. Where an answer is blank, make a sensible choice and add it as a "Details:" bullet starting "Assumed:".',
+        'Reply with the line PROMPT, then the prompt.',
+      ]
+    : [
+        'Below is my rough request, typed as it came to mind.',
+        'If something is unclear enough that a wrong guess would waste work, reply with the line QUESTIONS, then a numbered list of at most 5 short questions. Ask only what truly matters; skip what you can reasonably assume.',
+        'Otherwise reply with the line PROMPT, then the prompt.',
+      ]
+
   return [
-    'Rewrite the draft prompt below into a stronger, more ambitious prompt that I will send to you as my next message.',
+    'Turn my request into a clean prompt that I will send you as my next message. Do not do the work and do not call any tool.',
+    context,
     '',
-    'Do not answer it, carry it out, or call any tool. Reply with the rewritten prompt only: no preamble, no quotes, no code fence around it.',
+    ...round,
     '',
-    'Make it:',
-    '- Clear about the goal and why it matters, so the work aims at the real outcome, not the literal words.',
-    '- Ambitious: ask for the complete, polished result, not a minimal one; include the natural next steps and edge cases a senior expert would cover.',
-    '- Concrete: name the deliverables, the success criteria and how to verify them (tests, checks, examples).',
-    '- Scoped: state constraints and what to leave alone; ask questions first only where a wrong guess would waste work.',
-    withConversation
-      ? '- Grounded in this conversation: use the files, names and decisions we already settled, so nothing has to be re-explained.'
-      : '- Self-contained: do not invent facts, file names or numbers the draft does not give.',
+    ...SHAPE,
     '',
-    'Keep my intent, my language and every name, path, number and quote exactly as written. Keep it as short as it can be while doing all of that.',
-    '',
-    '<draft>',
+    '<request>',
     draft,
-    '</draft>',
+    '</request>',
   ].join('\n')
 }
 
-/** Strips what a model sometimes wraps a prompt in. */
-export function cleanRewrite(text: string) {
+/** What the model answered: questions to put in the box, or the prompt. */
+export type MasterReply = { kind: 'questions'; questions: string[] } | { kind: 'prompt'; text: string }
+
+/** Reads the model's reply, forgiving the wrappers a model sometimes adds. */
+export function parseReply(text: string): MasterReply {
   let out = text.trim()
   const fence = /^```[a-zA-Z]*\n([\s\S]*?)\n```$/.exec(out)
   if (fence?.[1] !== undefined) out = fence[1].trim()
-  const tagged = /^<prompt>\s*([\s\S]*?)\s*<\/prompt>$/.exec(out)
-  if (tagged?.[1] !== undefined) out = tagged[1].trim()
 
-  return out
+  const head = /^(QUESTIONS|PROMPT):?[ \t]*\n?/i.exec(out)
+  const body = head ? out.slice(head[0].length).trim() : out
+
+  if (head?.[1]?.toUpperCase() === 'QUESTIONS') {
+    const questions = body
+      .split('\n')
+      .map(line => line.replace(/^\s*(\d+[.)]|[-*])\s*/, '').trim())
+      .filter(line => line.length > 0)
+    if (questions.length > 0) return { kind: 'questions', questions }
+  }
+
+  const unfenced = /^```[a-zA-Z]*\n([\s\S]*?)\n```$/.exec(body)
+
+  return { kind: 'prompt', text: (unfenced?.[1] ?? body).trim() }
+}
+
+/** The draft with the questions under it, an answer line after each. */
+export function withQuestions(draft: string, questions: readonly string[]) {
+  const base = draft.split(QUESTIONS_MARK)[0]?.trimEnd() ?? draft
+  const asked = questions.map((q, i) => `${i + 1}. ${q}\n${ANSWER}`).join('\n')
+
+  return `${base}\n\n${QUESTIONS_MARK} answer after each →, then press Master prompt again\n${asked}`
 }
 
 // Ring drawing ------------------------------------------------------------
@@ -151,7 +198,7 @@ export async function runMaster($: $) {
   try {
     const usage = await $.session.usage()
     const hasConversation = config.useConversation && usage.context.tokens !== undefined
-    const ask = { maxTokens: 4096, timeoutMs: 180_000 }
+    const ask = { maxTokens: 2048, timeoutMs: 180_000 }
     let result
 
     try {
@@ -177,21 +224,27 @@ export async function runMaster($: $) {
       return
     }
 
-    const rewrite = cleanRewrite(result.text)
+    const reply = parseReply(result.text)
     const { text: current } = await $.prompt.read()
     if (current !== draft) {
       $.ui.toast('Your draft changed while rewriting, so it was kept as is.')
       return
     }
 
-    const filled = await $.prompt.fill({ text: rewrite, mode: 'replace' })
+    const next =
+      reply.kind === 'questions' ? withQuestions(draft, reply.questions) : reply.text
+    const filled = await $.prompt.fill({ text: next, mode: 'replace' })
     if (!filled.isFilled) {
       $.ui.toast('Could not put the Master prompt in the box (a dialog is open?).')
       return
     }
 
     await update($, master, m => ({ ...m, original: draft }))
-    $.ui.toast('Master prompt is in the box. Read it, then send (or Undo).')
+    $.ui.toast(
+      reply.kind === 'questions'
+        ? 'Answer the questions in the box, then press Master prompt again.'
+        : 'Master prompt is in the box. Read it, then send (or Undo).',
+    )
   } catch (error) {
     $.ui.toast(`Master prompt failed: ${String(error)}`)
   } finally {

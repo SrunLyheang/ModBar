@@ -273,3 +273,61 @@ test('the bar yields to a survey', async ($, on) => {
   expect(await ui.find({ key: 'master' })).toBeUndefined()
   await ui.unmount()
 })
+
+test('Master prompt asks questions in the box, then turns the answers into simple goals', async ($, on) => {
+  engine(on)
+  const box = promptBox(on, 'fix login, fix the login bug, also add dark mode')
+  let round = 0
+  const calls = model(on, () => {
+    round += 1
+    return round === 1
+      ? reply('QUESTIONS\n1. Web or mobile login?\n2. Dark mode for the whole app?')
+      : reply('PROMPT\nGoals:\n1. Fix the web login bug.\n2. Add dark mode to the whole app.')
+  })
+  await start($)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    round = 0
+    calls.length = 0
+    box.text = 'fix login, fix the login bug, also add dark mode'
+    const ui = await $.ui.mount({ ...BAND, surface })
+
+    // Press 1: the questions land under the draft, an answer line after each.
+    await ui.press({ key: 'master' })
+    expect(calls[0]?.prompt).toContain('QUESTIONS')
+    expect(box.text).toBe(
+      'fix login, fix the login bug, also add dark mode\n\n' +
+        '── Master prompt questions ── answer after each →, then press Master prompt again\n' +
+        '1. Web or mobile login?\n→ \n' +
+        '2. Dark mode for the whole app?\n→ ',
+    )
+
+    // The person answers in the box, then presses again.
+    box.text = box.text.replace('login?\n→ ', 'login?\n→ web').replace('app?\n→ ', 'app?\n→ yes')
+    await ui.press({ key: 'master' })
+    expect(calls[1]?.prompt).toContain('my answers')
+    expect(calls[1]?.prompt).toContain('→ web')
+    expect(calls[1]?.prompt).not.toContain('reply with the line QUESTIONS')
+    expect(box.text).toBe('Goals:\n1. Fix the web login bug.\n2. Add dark mode to the whole app.')
+
+    // Undo goes back one step: to the answered questions.
+    await ui.press({ key: 'undo' })
+    expect(box.text).toContain('→ web')
+    await ui.unmount()
+  }
+})
+
+test('a clear draft goes straight to the prompt, and every ask says to dedupe into goals', async ($, on) => {
+  engine(on)
+  const box = promptBox(on, 'rename foo to bar in src/a.ts, rename foo to bar')
+  const calls = model(on, () => reply('PROMPT\nGoals:\n1. Rename foo to bar in src/a.ts.'))
+  await start($)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'master' })
+
+  expect(calls[0]?.prompt).toContain('Remove duplicates')
+  expect(calls[0]?.prompt).toContain('Goals:')
+  expect(box.text).toBe('Goals:\n1. Rename foo to bar in src/a.ts.')
+  await ui.unmount()
+})
