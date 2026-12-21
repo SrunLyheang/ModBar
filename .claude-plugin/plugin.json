@@ -4,6 +4,12 @@
   "description": "A bar above the prompt: context and usage-limit rings, prompt cache warm/cold, and a Master prompt button that rewrites your draft.",
   "types": "./types/index.d.ts",
   "userConfig": {
+    "masterPrompt": {
+      "type": "boolean",
+      "title": "Show Master prompt button",
+      "description": "Adds a button that rewrites your draft into a short prompt. Each press is one model call and uses tokens. Off: no button, no model calls.",
+      "default": false
+    },
     "useConversation": {
       "type": "boolean",
       "title": "Master prompt reads the conversation",

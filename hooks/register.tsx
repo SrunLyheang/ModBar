@@ -46,48 +46,24 @@ export function cacheMinutesLeft(expiresAt: number | undefined, at: number) {
   return Math.ceil((expiresAt - at) / 60_000)
 }
 
-/** The line that starts the questions Master prompt puts in the box. */
-export const QUESTIONS_MARK = '── Master prompt questions ──'
-const ANSWER = '→ '
-
-/** How the final prompt is written, the same in both rounds. */
-const SHAPE = [
-  'Write the prompt like this, and keep it simple:',
-  '- Remove duplicates: merge every point that says the same thing, so each idea appears once.',
-  '- "Goals:" then a numbered list, one short line per goal, in plain words.',
-  '- "Details:" then bullets, only for constraints, names or specifics I actually gave. Leave it out if there are none.',
-  '- Keep my names, paths, numbers and quotes exactly as written. Add no new requirements, no filler, no headings beyond these.',
-]
-
 /**
- * The instructions for one press. With no questions in the draft yet, the
- * model may ask; once the draft holds answered questions, it writes the prompt.
+ * The instructions for one press: rewrite the rough draft as a short, plain
+ * prompt. One press, one answer: no questions round.
  */
 export function masterAsk(draft: string, withConversation: boolean) {
-  const isAnswerRound = draft.includes(QUESTIONS_MARK)
-  const context = withConversation
-    ? 'Use what this conversation already settled; never ask about that.'
-    : 'Do not invent facts, file names or numbers I did not give.'
-
-  const round = isAnswerRound
-    ? [
-        'Below is my rough request, followed by your questions and my answers (after each →).',
-        'Use the answers. Where an answer is blank, make a sensible choice and add it as a "Details:" bullet starting "Assumed:".',
-        'Reply with the line PROMPT, then the prompt.',
-      ]
-    : [
-        'Below is my rough request, typed as it came to mind.',
-        'If something is unclear enough that a wrong guess would waste work, reply with the line QUESTIONS, then a numbered list of at most 5 short questions. Ask only what truly matters; skip what you can reasonably assume.',
-        'Otherwise reply with the line PROMPT, then the prompt.',
-      ]
-
   return [
-    'Turn my request into a clean prompt that I will send you as my next message. Do not do the work and do not call any tool.',
-    context,
+    'Rewrite my rough request below as a short, clear prompt that I will send you next. Do not do the work and do not call any tool.',
+    withConversation
+      ? 'Use what this conversation already settled.'
+      : 'Do not invent facts, file names or numbers I did not give.',
     '',
-    ...round,
-    '',
-    ...SHAPE,
+    'Rules:',
+    '- Plain, everyday words. Short sentences.',
+    '- Start with one sentence that says what to do.',
+    '- Only if there are several separate tasks or specifics, follow with a short "- " list, one line each.',
+    '- Say each thing once. Keep my names, paths and numbers exactly.',
+    '- No headings, no labels, no extra requirements, no filler. Shorter than my request when possible.',
+    '- Reply with the prompt only.',
     '',
     '<request>',
     draft,
@@ -95,37 +71,13 @@ export function masterAsk(draft: string, withConversation: boolean) {
   ].join('\n')
 }
 
-/** What the model answered: questions to put in the box, or the prompt. */
-export type MasterReply = { kind: 'questions'; questions: string[] } | { kind: 'prompt'; text: string }
-
-/** Reads the model's reply, forgiving the wrappers a model sometimes adds. */
-export function parseReply(text: string): MasterReply {
+/** The prompt from the model's reply, without the wrappers a model sometimes adds. */
+export function parseReply(text: string) {
   let out = text.trim()
   const fence = /^```[a-zA-Z]*\n([\s\S]*?)\n```$/.exec(out)
   if (fence?.[1] !== undefined) out = fence[1].trim()
 
-  const head = /^(QUESTIONS|PROMPT):?[ \t]*\n?/i.exec(out)
-  const body = head ? out.slice(head[0].length).trim() : out
-
-  if (head?.[1]?.toUpperCase() === 'QUESTIONS') {
-    const questions = body
-      .split('\n')
-      .map(line => line.replace(/^\s*(\d+[.)]|[-*])\s*/, '').trim())
-      .filter(line => line.length > 0)
-    if (questions.length > 0) return { kind: 'questions', questions }
-  }
-
-  const unfenced = /^```[a-zA-Z]*\n([\s\S]*?)\n```$/.exec(body)
-
-  return { kind: 'prompt', text: (unfenced?.[1] ?? body).trim() }
-}
-
-/** The draft with the questions under it, an answer line after each. */
-export function withQuestions(draft: string, questions: readonly string[]) {
-  const base = draft.split(QUESTIONS_MARK)[0]?.trimEnd() ?? draft
-  const asked = questions.map((q, i) => `${i + 1}. ${q}\n${ANSWER}`).join('\n')
-
-  return `${base}\n\n${QUESTIONS_MARK} answer after each →, then press Master prompt again\n${asked}`
+  return out.replace(/^PROMPT:?[ \t]*\n?/i, '').trim()
 }
 
 // Ring drawing ------------------------------------------------------------
@@ -174,7 +126,7 @@ function pct(percent: number | undefined) {
 // Hooks --------------------------------------------------------------------
 
 // Module-level: what one load of the mod holds outside $.state.
-const config = { useConversation: true, model: 'opus' }
+const config = { masterPrompt: false, useConversation: true, model: 'opus' }
 let ticker: { cancel: () => void } | undefined
 let stop: AbortController | undefined
 
@@ -186,6 +138,8 @@ export async function refresh($: $) {
 }
 
 export async function runMaster($: $) {
+  if (!config.masterPrompt) return // off: never call the model
+
   const { text: draft } = await $.prompt.read()
   if (!draft.trim()) {
     $.ui.toast('Type a draft in the prompt box first, then press Master prompt.')
@@ -198,13 +152,15 @@ export async function runMaster($: $) {
   try {
     const usage = await $.session.usage()
     const hasConversation = config.useConversation && usage.context.tokens !== undefined
-    const ask = { maxTokens: 2048, timeoutMs: 180_000 }
+    const timeoutMs = 180_000
     let result
 
+    // The fork thinks as hard as the session does, so it takes the session's
+    // own token limit: a fixed maxTokens below the thinking budget is a 400.
     try {
       result = hasConversation
         ? await $.model.complete(
-            { ...ask, from: {}, prompt: masterAsk(draft, true) },
+            { timeoutMs, from: {}, prompt: masterAsk(draft, true) },
             { signal: stop.signal },
           )
         : undefined
@@ -212,27 +168,38 @@ export async function runMaster($: $) {
       result = undefined // the engine refused the fork: rewrite the draft alone
     }
 
+    // A fork that fails at the API also falls back to the draft alone.
+    if (result && !result.isAnswered && result.reason === 'api-error') result = undefined
+
     result ??= await $.model.complete(
-      { ...ask, model: config.model, prompt: masterAsk(draft, false) },
+      { maxTokens: 2048, timeoutMs, model: config.model, prompt: masterAsk(draft, false) },
       { signal: stop.signal },
     )
 
     if (!result.isAnswered) {
       if (result.reason !== 'aborted') {
-        $.ui.toast(`Master prompt failed (${result.reason}). Your draft is unchanged.`)
+        const detail =
+          result.reason === 'api-error'
+            ? [result.status, result.error].filter(Boolean).join(' ')
+            : ''
+        $.ui.toast(
+          `Master prompt failed (${result.reason}${detail ? `: ${detail}` : ''}). Your draft is unchanged.`,
+        )
       }
       return
     }
 
-    const reply = parseReply(result.text)
+    const next = parseReply(result.text)
+    if (!next) {
+      $.ui.toast('Master prompt came back empty. Your draft is unchanged.')
+      return
+    }
     const { text: current } = await $.prompt.read()
     if (current !== draft) {
       $.ui.toast('Your draft changed while rewriting, so it was kept as is.')
       return
     }
 
-    const next =
-      reply.kind === 'questions' ? withQuestions(draft, reply.questions) : reply.text
     const filled = await $.prompt.fill({ text: next, mode: 'replace' })
     if (!filled.isFilled) {
       $.ui.toast('Could not put the Master prompt in the box (a dialog is open?).')
@@ -240,11 +207,7 @@ export async function runMaster($: $) {
     }
 
     await update($, master, m => ({ ...m, original: draft }))
-    $.ui.toast(
-      reply.kind === 'questions'
-        ? 'Answer the questions in the box, then press Master prompt again.'
-        : 'Master prompt is in the box. Read it, then send (or Undo).',
-    )
+    $.ui.toast('Master prompt is in the box. Read it, then send (or Undo).')
   } catch (error) {
     $.ui.toast(`Master prompt failed: ${String(error)}`)
   } finally {
@@ -254,6 +217,7 @@ export async function runMaster($: $) {
 }
 
 export const register: Register = (on, options) => {
+  config.masterPrompt = options.masterPrompt === true
   config.useConversation = options.useConversation !== false
   config.model = typeof options.model === 'string' ? options.model : 'opus'
 
@@ -333,16 +297,18 @@ export const register: Register = (on, options) => {
             </Text>
           </Box>
           <Box gap={1}>
-            {m.original !== null && !m.isBusy ? (
+            {config.masterPrompt && m.original !== null && !m.isBusy ? (
               <Button key="undo" label="Undo" hotkey="u" onPress={onUndo} />
             ) : null}
-            <Button
-              key="master"
-              label={m.isBusy ? 'Rewriting… (cancel)' : 'Master prompt'}
-              hotkey="m"
-              variant="primary"
-              onPress={onMaster}
-            />
+            {config.masterPrompt ? (
+              <Button
+                key="master"
+                label={m.isBusy ? 'Rewriting… (cancel)' : 'Master prompt'}
+                hotkey="m"
+                variant="primary"
+                onPress={onMaster}
+              />
+            ) : null}
           </Box>
         </Box>
       )
@@ -374,15 +340,17 @@ export const register: Register = (on, options) => {
             </Text>
           </Box>
           <Box gap="sm" alignItems="center">
-            {m.original !== null && !m.isBusy ? (
+            {config.masterPrompt && m.original !== null && !m.isBusy ? (
               <Button key="undo" label="Undo" onPress={onUndo} />
             ) : null}
-            <Button
-              key="master"
-              label={m.isBusy ? 'Rewriting… (cancel)' : 'Master prompt'}
-              variant="primary"
-              onPress={onMaster}
-            />
+            {config.masterPrompt ? (
+              <Button
+                key="master"
+                label={m.isBusy ? 'Rewriting… (cancel)' : 'Master prompt'}
+                variant="primary"
+                onPress={onMaster}
+              />
+            ) : null}
           </Box>
         </Box>
       )
