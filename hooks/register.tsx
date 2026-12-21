@@ -31,6 +31,7 @@ export function toGauges(figures: {
 
   return {
     context: figures.context.percent,
+    contextTokens: figures.context.tokens,
     fiveHour: limit('five_hour'),
     sevenDay: limit('seven_day'),
     cacheExpiresAt: cache?.isWarm ? cache.expiresAt : undefined,
@@ -80,6 +81,92 @@ export function parseReply(text: string) {
   return out.replace(/^PROMPT:?[ \t]*\n?/i, '').trim()
 }
 
+// Warnings -----------------------------------------------------------------
+// Plain checks on figures the engine already measured: no model call, and
+// nothing is added to the conversation. A warning holds the prompt back once;
+// Enter again on the same text sends it.
+
+/** Usage limit (5-hour or 7-day) at which a big prompt gets a warning. */
+export const LIMIT_WARN_PERCENT = 90
+/** A prompt this long (characters, about 400 tokens) counts as big. */
+export const BIG_PROMPT_CHARS = 1500
+/** A prompt with this many list lines (several tasks) counts as big. */
+export const BIG_PROMPT_LIST_LINES = 3
+/** Context size (tokens) from which continuing gets a handoff warning. */
+export const CONTEXT_WARN_TOKENS = 300_000
+/** After a handoff warning is passed, warn again this many tokens later. */
+export const CONTEXT_WARN_STEP = 100_000
+/** After a limit warning is passed, warn again this many points later. */
+export const LIMIT_WARN_STEP = 5
+/** How long "Enter again to send anyway" stays valid. */
+const CONFIRM_MS = 5 * 60_000
+
+/** Whether a prompt is big enough to start a long task. */
+export function isBigPrompt(text: string, attachments = 0) {
+  if (attachments > 0) return true
+  if (text.length >= BIG_PROMPT_CHARS) return true
+  const listLines = text.split('\n').filter(l => /^\s*(?:[-*•]|\d+[.)])\s+\S/.test(l)).length
+
+  return listLines >= BIG_PROMPT_LIST_LINES
+}
+
+/** The fuller of the two usage limits, with its name, or null when unknown. */
+export function topLimit(g: Gauges) {
+  const five = g.fiveHour ?? -1
+  const seven = g.sevenDay ?? -1
+  if (five < 0 && seven < 0) return null
+
+  return five >= seven
+    ? { name: '5-hour', percent: five }
+    : { name: '7-day', percent: seven }
+}
+
+/** Tokens as a short figure: 312k. */
+export function kTokens(tokens: number) {
+  return `${Math.round(tokens / 1000)}k`
+}
+
+/** What was already warned about and passed, so the same warning does not nag. */
+type Passed = { limitAt: number | null; contextAt: number | null }
+
+/** The warnings for one prompt, empty when none applies. */
+export function warningsFor(
+  g: Gauges,
+  prompt: { text: string; attachments?: number },
+  passed: Passed = { limitAt: null, contextAt: null },
+) {
+  const out: { kind: 'limit' | 'context'; level: number; text: string }[] = []
+
+  const top = topLimit(g)
+  if (
+    top &&
+    top.percent >= LIMIT_WARN_PERCENT &&
+    (passed.limitAt === null || top.percent >= passed.limitAt + LIMIT_WARN_STEP || top.percent < passed.limitAt) &&
+    isBigPrompt(prompt.text, prompt.attachments)
+  ) {
+    out.push({
+      kind: 'limit',
+      level: top.percent,
+      text: `Your ${top.name} limit is at ${Math.round(top.percent)}% and this is a big prompt: the limit may run out before Claude finishes.`,
+    })
+  }
+
+  const tokens = g.contextTokens
+  if (
+    tokens !== undefined &&
+    tokens >= CONTEXT_WARN_TOKENS &&
+    (passed.contextAt === null || tokens >= passed.contextAt + CONTEXT_WARN_STEP || tokens < passed.contextAt)
+  ) {
+    out.push({
+      kind: 'context',
+      level: tokens,
+      text: `Context is at ${kTokens(tokens)} tokens. Ask Claude to write a handoff file (HANDOFF.md) and continue in a new session.`,
+    })
+  }
+
+  return out
+}
+
 // Ring drawing ------------------------------------------------------------
 
 const GREEN = '#2fa36b'
@@ -126,7 +213,9 @@ function pct(percent: number | undefined) {
 // Hooks --------------------------------------------------------------------
 
 // Module-level: what one load of the mod holds outside $.state.
-const config = { masterPrompt: false, useConversation: true, model: 'opus' }
+const config = { masterPrompt: false, useConversation: true, model: 'opus', warnings: true }
+const passed: Passed = { limitAt: null, contextAt: null }
+let held: { text: string; at: number; warnings: ReturnType<typeof warningsFor> } | null = null
 let ticker: { cancel: () => void } | undefined
 let stop: AbortController | undefined
 
@@ -220,9 +309,13 @@ export const register: Register = (on, options) => {
   config.masterPrompt = options.masterPrompt === true
   config.useConversation = options.useConversation !== false
   config.model = typeof options.model === 'string' ? options.model : 'opus'
+  config.warnings = options.warnings !== false
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
+    passed.limitAt = null
+    passed.contextAt = null
+    held = null
     await refresh($)
 
     // Redraw the cache countdown as minutes pass, with no model call.
@@ -246,7 +339,40 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     await update($, master, m => ({ ...m, original: null }))
 
-    return next(e)
+    // Only the person's own prompts, typed here or from their phone.
+    const isOwn = e.origin.kind === 'composer' || e.origin.kind === 'bridge'
+    if (!config.warnings || !isOwn) return next(e)
+
+    const t = await $.clock.now()
+
+    // Enter again on a held prompt: send it, and remember what was passed.
+    if (held && held.text === e.text && t - held.at <= CONFIRM_MS) {
+      for (const w of held.warnings) {
+        if (w.kind === 'limit') passed.limitAt = w.level
+        else passed.contextAt = w.level
+      }
+      held = null
+      return next(e)
+    }
+    held = null
+
+    const warnings = warningsFor(
+      await read($, gauges),
+      { text: e.text, attachments: e.attachments?.length ?? 0 },
+      passed,
+    )
+    if (warnings.length === 0) return next(e)
+
+    held = { text: e.text, at: t, warnings }
+    const text = e.text
+    // Put the draft back once the engine has cleared the box.
+    $.clock.after(50, () => {
+      void $.prompt.fill({ text, mode: 'replace' })
+    })
+
+    return {
+      drop: `ModBar: ${warnings.map(w => w.text).join(' ')} Press Enter again to send anyway.`,
+    }
   }).catch(($, e, next) => next(e)) // never hold a prompt back
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -258,6 +384,10 @@ export const register: Register = (on, options) => {
     const at = (await read($, now)) || (await $.clock.now())
     const m = await read($, master)
     const left = cacheMinutesLeft(g.cacheExpiresAt, at)
+    const handoff =
+      config.warnings && g.contextTokens !== undefined && g.contextTokens >= CONTEXT_WARN_TOKENS
+        ? `${kTokens(g.contextTokens)}: write a handoff`
+        : null
 
     
     function onMaster() {
@@ -295,6 +425,11 @@ export const register: Register = (on, options) => {
               <Text dimColor> cache </Text>
               {left === null ? 'cold' : `warm ${left}m`}
             </Text>
+            {handoff ? (
+              <Text key="handoff" color="warning">
+                ⚠ {handoff}
+              </Text>
+            ) : null}
           </Box>
           <Box gap={1}>
             {config.masterPrompt && m.original !== null && !m.isBusy ? (
@@ -338,6 +473,11 @@ export const register: Register = (on, options) => {
               <Text color={left === null ? 'inactive' : 'success'}>●</Text>{' '}
               {left === null ? 'Cache cold' : `Cache warm · ${left}m left`}
             </Text>
+            {handoff ? (
+              <Text key="handoff" size="footnote" color="warning">
+                ⚠ {handoff}
+              </Text>
+            ) : null}
           </Box>
           <Box gap="sm" alignItems="center">
             {config.masterPrompt && m.original !== null && !m.isBusy ? (

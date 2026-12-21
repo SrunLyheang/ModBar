@@ -1,9 +1,16 @@
 {
   "name": "modbar",
   "version": "0.1.1",
-  "description": "A bar above the prompt: context and usage-limit rings, prompt cache warm/cold, and a Master prompt button that rewrites your draft.",
+  "description": "A bar above the prompt: context and usage-limit rings, prompt cache warm/cold, limit and context warnings, and an opt-in Master prompt button that rewrites your draft.",
+  "license": "MIT",
   "types": "./types/index.d.ts",
   "userConfig": {
+    "warnings": {
+      "type": "boolean",
+      "title": "Limit and context warnings",
+      "description": "Holds a big prompt back once when your 5-hour or 7-day limit is at 90% or more, and any prompt once context passes 300k tokens (handoff reminder). Press Enter again to send. No model calls.",
+      "default": true
+    },
     "masterPrompt": {
       "type": "boolean",
       "title": "Show Master prompt button",
@@ -21,7 +28,11 @@
       "title": "Master prompt model",
       "description": "Model for a rewrite that does not read the conversation (and for the first prompt of a session).",
       "default": "opus",
-      "options": ["opus", "sonnet", "haiku"]
+      "options": [
+        "opus",
+        "sonnet",
+        "haiku"
+      ]
     }
   }
 }

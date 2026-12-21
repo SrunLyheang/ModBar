@@ -2,6 +2,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { ModelCompleteInput, ModelCompleteResult, On, SessionUsage } from 'claude-code'
 
+import { isBigPrompt, warningsFor } from '../hooks/register'
+
 const T0 = 1_000_000_000
 const MIN = 60_000
 const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
@@ -347,4 +349,90 @@ test('one press turns a messy draft into a short, plain prompt', ON, async ($, o
     expect(box.text).toBe('fix login, fix the login bug, also add dark mode')
     await ui.unmount()
   }
+})
+
+// Warnings ------------------------------------------------------------------
+
+const BIG = 'Do this:\n- refactor auth\n- add tests\n- update docs'
+
+test('a big prompt is long, has attachments, or lists several tasks', () => {
+  expect(isBigPrompt('fix the typo')).toBe(false)
+  expect(isBigPrompt('x'.repeat(1500))).toBe(true)
+  expect(isBigPrompt('look', 1)).toBe(true)
+  expect(isBigPrompt(BIG)).toBe(true)
+})
+
+test('limit warning: only at 90% or more and only for a big prompt', () => {
+  expect(warningsFor({ fiveHour: 89 }, { text: BIG })).toEqual([])
+  expect(warningsFor({ fiveHour: 95 }, { text: 'small' })).toEqual([])
+  const w = warningsFor({ fiveHour: 20, sevenDay: 91 }, { text: BIG })
+  expect(w).toHaveLength(1)
+  expect(w[0]?.text).toContain('7-day limit is at 91%')
+  // passed at 91: quiet until 96
+  expect(warningsFor({ sevenDay: 93 }, { text: BIG }, { limitAt: 91, contextAt: null })).toEqual([])
+  expect(warningsFor({ sevenDay: 96 }, { text: BIG }, { limitAt: 91, contextAt: null })).toHaveLength(1)
+})
+
+test('context warning: from 300k tokens, again every 100k once passed', () => {
+  expect(warningsFor({ contextTokens: 299_000 }, { text: 'hi' })).toEqual([])
+  const w = warningsFor({ contextTokens: 312_000 }, { text: 'hi' })
+  expect(w[0]?.text).toContain('312k')
+  expect(w[0]?.text).toContain('handoff')
+  expect(warningsFor({ contextTokens: 350_000 }, { text: 'hi' }, { limitAt: null, contextAt: 312_000 })).toEqual([])
+  expect(warningsFor({ contextTokens: 412_000 }, { text: 'hi' }, { limitAt: null, contextAt: 312_000 })).toHaveLength(1)
+})
+
+/** The engine beneath the mod taking prompts in. */
+function core(on: On) {
+  const entered: string[] = []
+  on('prompt.submit', (_, e) => {
+    entered.push(e.text)
+    return { text: e.text }
+  })
+  return entered
+}
+
+const COMPOSER = { kind: 'composer' } as const
+
+test('a warned prompt is held once, put back in the box, and sent on Enter again', async ($, on) => {
+  const clock = engine(on, { ...USAGE, context: { tokens: 320_000, window: 1_000_000, percent: 32 } })
+  const box = promptBox(on, '')
+  const entered = core(on)
+  const calls = model(on, () => reply('x'))
+  await start($)
+
+  const first = await $.prompt.submit({ text: 'keep going', wait: false, origin: COMPOSER })
+  expect(first.drop).toContain('320k')
+  expect(first.drop).toContain('Enter again')
+  expect(entered).toEqual([])
+  await clock.advance(100)
+  expect(box.text).toBe('keep going')
+
+  const second = await $.prompt.submit({ text: 'keep going', wait: false, origin: COMPOSER })
+  expect(second.drop).toBeUndefined()
+  expect(entered).toEqual(['keep going'])
+
+  // passed: the next prompt goes straight through
+  await $.prompt.submit({ text: 'and more', wait: false, origin: COMPOSER })
+  expect(entered).toEqual(['keep going', 'and more'])
+  expect(calls).toHaveLength(0) // no model call
+})
+
+test('the bar shows a handoff hint past 300k', async ($, on) => {
+  engine(on, { ...USAGE, context: { tokens: 320_000, window: 1_000_000, percent: 32 } })
+  await start($)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ type: 'Text', text: /320k.*write a handoff/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('warnings can be turned off', { options: { warnings: false } }, async ($, on) => {
+  engine(on, { ...USAGE, context: { tokens: 320_000, window: 1_000_000, percent: 32 } })
+  const entered = core(on)
+  await start($)
+  const r = await $.prompt.submit({ text: 'go', wait: false, origin: COMPOSER })
+  expect(r.drop).toBeUndefined()
+  expect(entered).toEqual(['go'])
 })

@@ -2,6 +2,8 @@
 export type Gauges = {
   /** Context window fill, 0–100; absent before the first response. */
   context?: number
+  /** Context size in tokens; absent before the first response. */
+  contextTokens?: number
   /** 5-hour usage limit used, 0–100; absent off a subscription. */
   fiveHour?: number
   /** 7-day usage limit used, 0–100; absent off a subscription. */
