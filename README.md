@@ -3,7 +3,7 @@
 A Claude Code mod that adds one bar above your prompt box.
 
 ```
-◑ ctx 42%   ◕ 5h 64%   ○ 7d 12%   ♨ cache warm 42m          [ Master prompt ]
+◑ ctx 42%   ◕ 5h 64%   ○ 7d 12%   ♨ cache warm 42m          [ Master prompt ] (optional)
 ```
 
 - **Rings**: how full your context window is, and how much of your 5-hour and 7-day usage limits you have used. Green under 50%, amber under 80%, red from 80%. A dash means Claude Code has no figure yet (before the first reply, or when you are not on a subscription).
