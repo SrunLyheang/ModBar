@@ -198,13 +198,15 @@ export async function runMaster($: $) {
   try {
     const usage = await $.session.usage()
     const hasConversation = config.useConversation && usage.context.tokens !== undefined
-    const ask = { maxTokens: 2048, timeoutMs: 180_000 }
+    const timeoutMs = 180_000
     let result
 
+    // The fork thinks as hard as the session does, so it takes the session's
+    // own token limit: a fixed maxTokens below the thinking budget is a 400.
     try {
       result = hasConversation
         ? await $.model.complete(
-            { ...ask, from: {}, prompt: masterAsk(draft, true) },
+            { timeoutMs, from: {}, prompt: masterAsk(draft, true) },
             { signal: stop.signal },
           )
         : undefined
@@ -212,14 +214,23 @@ export async function runMaster($: $) {
       result = undefined // the engine refused the fork: rewrite the draft alone
     }
 
+    // A fork that fails at the API also falls back to the draft alone.
+    if (result && !result.isAnswered && result.reason === 'api-error') result = undefined
+
     result ??= await $.model.complete(
-      { ...ask, model: config.model, prompt: masterAsk(draft, false) },
+      { maxTokens: 2048, timeoutMs, model: config.model, prompt: masterAsk(draft, false) },
       { signal: stop.signal },
     )
 
     if (!result.isAnswered) {
       if (result.reason !== 'aborted') {
-        $.ui.toast(`Master prompt failed (${result.reason}). Your draft is unchanged.`)
+        const detail =
+          result.reason === 'api-error'
+            ? [result.status, result.error].filter(Boolean).join(' ')
+            : ''
+        $.ui.toast(
+          `Master prompt failed (${result.reason}${detail ? `: ${detail}` : ''}). Your draft is unchanged.`,
+        )
       }
       return
     }

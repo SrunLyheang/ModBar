@@ -256,6 +256,27 @@ test('a failed model call leaves the draft alone', async ($, on) => {
   await ui.unmount()
 })
 
+test('a fork that fails at the API falls back to the draft alone, with no token cap on the fork', async ($, on) => {
+  engine(on)
+  const box = promptBox(on, 'tidy the readme')
+  const calls = model(on, e =>
+    e.from
+      ? { isAnswered: false, reason: 'api-error', status: 400, error: 'max_tokens too low', usage: ZERO }
+      : reply('PROMPT\nGoals:\n1. Tidy the README.'),
+  )
+  await start($)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'master' })
+
+  expect(calls).toHaveLength(2)
+  expect(calls[0]?.from).toBeDefined()
+  expect(calls[0]?.maxTokens).toBeUndefined()
+  expect(calls[1]?.from).toBeUndefined()
+  expect(box.text).toBe('Goals:\n1. Tidy the README.')
+  await ui.unmount()
+})
+
 test('the bar yields to a survey', async ($, on) => {
   engine(on)
   on('ui.render', ($, e) => {
